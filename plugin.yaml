@@ -4,6 +4,7 @@ kind: "Plugin"
 metadata:
   name: "ai-tags"
   annotations:
+    store.halo.run/app-id: "app-jbm1pveh"
     store.halo.run/required-apps: '["app-acslk9nu"]'
 spec:
   enabled: true
@@ -12,7 +13,7 @@ spec:
     name: "爱吃胡萝卜"
     website: "https://github.com/imasheep4869/halo-plugin-ai-tags"
   logo: "icon.png"
-  homepage: "https://github.com/imasheep4869/halo-plugin-ai-tags"
+  homepage: "https://www.halo.run/store/apps/app-jbm1pveh"
   repo: "https://github.com/imasheep4869/halo-plugin-ai-tags.git"
   issues: "https://github.com/imasheep4869/halo-plugin-ai-tags/issues"
   configMapName: "plugin-ai-tags-configmap"
