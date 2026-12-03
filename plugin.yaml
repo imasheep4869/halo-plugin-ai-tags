@@ -3,12 +3,15 @@ apiVersion: "plugin.halo.run/v1alpha1"
 kind: "Plugin"
 metadata:
   name: "ai-tags"
+  annotations:
+    store.halo.run/required-apps: '["app-acslk9nu"]'
 spec:
   enabled: true
   requires: ">=2.26.0"
   author:
     name: "爱吃胡萝卜"
     website: "https://github.com/imasheep4869/halo-plugin-ai-tags"
+  logo: "icon.png"
   homepage: "https://github.com/imasheep4869/halo-plugin-ai-tags"
   repo: "https://github.com/imasheep4869/halo-plugin-ai-tags.git"
   issues: "https://github.com/imasheep4869/halo-plugin-ai-tags/issues"
@@ -20,4 +23,5 @@ spec:
     ai-foundation: ">=1.0.0 & <2.0.0"
   license:
   - name: "GPL-3.0"
+    url: "https://github.com/imasheep4869/halo-plugin-ai-tags/blob/main/LICENSE"
   version: "0.6.0"

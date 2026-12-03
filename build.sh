@@ -34,6 +34,7 @@ javac --release 21 -encoding UTF-8 -cp "$CP" -d "$OUT" @"$ROOT/build/sources.txt
 
 echo "[3/4] 拷贝插件清单、配置与前端产物..."
 cp "$ROOT/plugin.yaml" "$OUT/"
+cp "$ROOT/icon.png" "$OUT/"
 cp -R "$ROOT/extensions" "$OUT/"
 mkdir -p "$OUT/META-INF"
 cp -R "$ROOT/manifest/META-INF/." "$OUT/META-INF/"
