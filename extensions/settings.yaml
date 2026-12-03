@@ -1,0 +1,97 @@
+apiVersion: v1alpha1
+kind: Setting
+metadata:
+  name: plugin-ai-tags-settings
+spec:
+  forms:
+    - group: default
+      label: 自动标签、封面与简介设置
+      formSchema:
+        # ---------- 标签 ----------
+        - $formkit: aiModelSelector
+          name: modelName
+          label: 提炼标签所用语言模型
+          modelType: language
+          placeholder: 留空则使用 AI Foundation 默认语言模型
+          help: 只能选择 AI Foundation 中已配置且启用的语言模型；建议选用标准对话模型，推理模型可能返回空正文
+        - $formkit: number
+          name: maxTags
+          label: 单篇文章最多标签数
+          value: 4
+          min: 1
+          max: 10
+          step: 1
+          validation: 'required|number|between:1,10'
+          help: 模型提炼后最多保留的标签个数，原有手动标签不计入此上限
+        - $formkit: number
+          name: temperature
+          label: 标签生成温度
+          value: 0.3
+          min: 0
+          max: 1
+          step: 0.1
+          validation: 'required|number|between:0,1'
+          help: 越低标签越克制稳定，越高越发散；标签提炼建议保持在 0.3 左右
+
+        # ---------- 封面 ----------
+        - $formkit: checkbox
+          name: coverEnabled
+          label: 发布时自动补齐缺失封面
+          value: true
+          help: 文章发布后，仅当文章尚未设置封面时由图片模型生成封面；已有封面保持不变，不会覆盖人工选择的图。失败不影响发布，模型调用可能产生费用
+        - $formkit: aiModelSelector
+          name: imageModelName
+          label: 封面图片生成模型
+          modelType: image-generation
+          placeholder: 留空则使用 AI Foundation 默认图片模型
+          help: 只能选择 AI Foundation 中已配置且启用的图片生成模型
+        - $formkit: textarea
+          name: coverPrompt
+          label: 封面提示词模板
+          value: "为这篇知识类文章生成一张博客封面图：现代简约风格，干净的浅色或柔和渐变背景，留白充足；用与文章主题相关的抽象几何图形、线条、图标或意象元素做点缀，配色沉稳协调、知性克制；画面中不要出现任何文字、字母、数字、水印，不要人物肖像，不要二次元或动漫风格；横版 16:9，构图居中平衡，适合作为知识库文章封面。文章标题：{title}"
+          placeholder: 请输入生成封面图时使用的提示词模板，可用 {title} 占位文章标题
+          validation: required
+          help: 插件会把文章标题和正文要点拼入提示词；{title} 会被替换为文章标题
+        - $formkit: select
+          name: aspectRatio
+          label: 封面宽高比
+          value: "16:9"
+          help: 博客封面建议使用 16:9。部分模型可能不支持所选宽高比，此时使用模型默认值
+          options:
+            - label: 16:9（博客封面推荐）
+              value: "16:9"
+            - label: 3:2
+              value: "3:2"
+            - label: 4:3
+              value: "4:3"
+            - label: 1:1
+              value: "1:1"
+            - label: 9:16（竖版）
+              value: "9:16"
+        - $formkit: attachmentPolicySelect
+          name: policyName
+          label: 封面图存储策略
+          value: ""
+          validation: required
+          help: 封面图上传到附件库时使用的存储策略
+        - $formkit: attachmentGroupSelect
+          name: groupName
+          label: 封面图分组
+          value: ""
+          help: 封面图上传到附件库时使用的分组，留空表示不分组
+
+        # ---------- 摘要 ----------
+        - $formkit: checkbox
+          name: summaryEnabled
+          label: 发布时自动生成文章简介
+          value: true
+          help: 文章发布后，仅当尚未填写摘要时由语言模型生成一段简短简介，显示在标题下方；已有手写摘要保持不变，不会覆盖。
+        - $formkit: number
+          name: summaryMaxLength
+          label: 简介字数上限
+          value: 100
+          min: 40
+          max: 200
+          step: 10
+          validation: 'required|number|between:40,200'
+          help: 生成的简介最多保留的字数（汉字计），模型提示词与最终截断都按此上限执行。

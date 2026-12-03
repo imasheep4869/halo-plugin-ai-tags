@@ -1,0 +1,23 @@
+---
+apiVersion: "plugin.halo.run/v1alpha1"
+kind: "Plugin"
+metadata:
+  name: "ai-tags"
+spec:
+  enabled: true
+  requires: ">=2.26.0"
+  author:
+    name: "爱吃胡萝卜"
+    website: "https://github.com/imasheep4869/halo-plugin-ai-tags"
+  homepage: "https://github.com/imasheep4869/halo-plugin-ai-tags"
+  repo: "https://github.com/imasheep4869/halo-plugin-ai-tags.git"
+  issues: "https://github.com/imasheep4869/halo-plugin-ai-tags/issues"
+  configMapName: "plugin-ai-tags-configmap"
+  settingName: "plugin-ai-tags-settings"
+  displayName: "AI 文章助手"
+  description: "文章发布时自动提炼标签、补齐封面与简介；内置 Markdown 导入面板，支持从本地文件、服务器目录、单链/RSS/GitHub 仓库扫描笔记，勾选后批量导入为文章，分类标签自动创建。复用 AI Foundation 模型能力。"
+  pluginDependencies:
+    ai-foundation: ">=1.0.0 & <2.0.0"
+  license:
+  - name: "GPL-3.0"
+  version: "0.6.0"

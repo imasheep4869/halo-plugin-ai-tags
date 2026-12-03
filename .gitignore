@@ -1,0 +1,18 @@
+# 构建产物与编译依赖
+*.jar
+build/
+out/
+ui/node_modules/
+ui/build/
+
+# 编辑器与系统文件
+.DS_Store
+*.iml
+.idea/
+.vscode/
+
+# 本地环境与凭据
+.env
+.env.*
+*.pem
+*.key
