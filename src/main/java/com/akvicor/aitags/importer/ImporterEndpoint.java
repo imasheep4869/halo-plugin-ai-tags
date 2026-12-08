@@ -22,8 +22,11 @@ import org.springframework.web.reactive.function.server.ServerRequest;
 import org.springframework.web.reactive.function.server.ServerResponse;
 
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 import run.halo.app.core.extension.endpoint.CustomEndpoint;
 import run.halo.app.extension.GroupVersion;
+
+import com.akvicor.aitags.setting.TagSettingService;
 
 /**
  * Markdown 导入后台接口：本地文件预览、服务器目录扫描、远程来源扫描、批量导入。
@@ -33,12 +36,24 @@ public class ImporterEndpoint implements CustomEndpoint {
 
     private static final Logger log = LoggerFactory.getLogger(ImporterEndpoint.class);
 
+    /** 单次目录扫描允许收录的 Markdown 文件数上限。 */
+    private static final int MAX_FILES = 200;
+
+    /** 单个 Markdown 文件读取大小上限（1 MB）。 */
+    private static final long MAX_FILE_BYTES = 1024L * 1024;
+
+    /** 目录递归最大深度。 */
+    private static final int MAX_DEPTH = 10;
+
     private final RemoteScanner remoteScanner;
     private final ImporterService importerService;
+    private final TagSettingService settingService;
 
-    public ImporterEndpoint(RemoteScanner remoteScanner, ImporterService importerService) {
+    public ImporterEndpoint(RemoteScanner remoteScanner, ImporterService importerService,
+        TagSettingService settingService) {
         this.remoteScanner = remoteScanner;
         this.importerService = importerService;
+        this.settingService = settingService;
     }
 
     @Override
@@ -83,44 +98,102 @@ public class ImporterEndpoint implements CustomEndpoint {
             .onErrorResume(e -> ServerResponse.badRequest().bodyValue(Map.of("message", e.getMessage())));
     }
 
-    /** 扫描服务器上给定目录下的 .md 文件。 */
+    /**
+     * 扫描服务器目录下的 .md 文件。仅允许访问配置的笔记根目录之内；
+     * 阻塞文件 I/O 安排在 boundedElastic，不占用 WebFlux 请求线程。
+     */
     private Mono<ServerResponse> scanDir(ServerRequest request) {
         return request.bodyToMono(Map.class)
             .flatMap(body -> {
-                String dir = body == null ? "" : str(body.get("dir"));
-                if (!StringUtils.hasText(dir)) {
-                    return ServerResponse.badRequest().bodyValue(Map.of("message", "目录路径为空"));
-                }
-                List<ImporterItem> items = scanDirectory(dir);
-                return ServerResponse.ok().bodyValue(Map.of("items", items));
+                String sub = body == null ? "" : str(body.get("dir")).trim();
+                return settingService.getSettings()
+                    .flatMap(settings -> {
+                        String rootCfg = settings.getNotesRootDir();
+                        if (!StringUtils.hasText(rootCfg)) {
+                            return ServerResponse.badRequest()
+                                .bodyValue(Map.of("message", "未配置笔记根目录，服务器目录扫描已禁用"));
+                        }
+                        return Mono.fromCallable(() -> scanDirectory(rootCfg.trim(), sub))
+                            .subscribeOn(Schedulers.boundedElastic())
+                            .flatMap(items -> ServerResponse.ok().bodyValue(Map.of("items", items)));
+                    });
             })
             .onErrorResume(e -> ServerResponse.badRequest().bodyValue(Map.of("message", e.getMessage())));
     }
 
-    private List<ImporterItem> scanDirectory(String dir) {
+    private List<ImporterItem> scanDirectory(String rootCfg, String sub) {
         List<ImporterItem> items = new ArrayList<>();
-        Path root = Paths.get(dir);
-        if (!Files.isDirectory(root)) {
+        Path configured = Paths.get(rootCfg);
+        if (!configured.isAbsolute()) {
             ImporterItem err = new ImporterItem();
             err.setSource("dir");
-            err.setOrigin(dir);
-            err.setError("目录不存在或不可读：" + dir);
+            err.setOrigin(sub);
+            err.setError("笔记根目录必须是服务器上的绝对路径");
             items.add(err);
             return items;
         }
-        try (Stream<Path> walk = Files.walk(root)) {
+        Path root = configured.toAbsolutePath().normalize();
+        Path target = StringUtils.hasText(sub) ? root.resolve(sub).normalize() : root;
+
+        if (!target.startsWith(root)) {
+            ImporterItem err = new ImporterItem();
+            err.setSource("dir");
+            err.setOrigin(sub);
+            err.setError("路径超出允许的笔记根目录");
+            items.add(err);
+            return items;
+        }
+        if (Files.isSymbolicLink(root) || Files.isSymbolicLink(target)) {
+            ImporterItem err = new ImporterItem();
+            err.setSource("dir");
+            err.setOrigin(sub);
+            err.setError("禁止通过符号链接访问目录");
+            items.add(err);
+            return items;
+        }
+        if (!Files.isDirectory(root)) {
+            ImporterItem err = new ImporterItem();
+            err.setSource("dir");
+            err.setOrigin(rootCfg);
+            err.setError("笔记根目录不存在或不可读：" + root);
+            items.add(err);
+            return items;
+        }
+        if (!Files.isDirectory(target)) {
+            ImporterItem err = new ImporterItem();
+            err.setSource("dir");
+            err.setOrigin(sub);
+            err.setError("目录不存在或不可读：" + target);
+            items.add(err);
+            return items;
+        }
+
+        int[] count = {0};
+        try (Stream<Path> walk = Files.walk(target, MAX_DEPTH)) {
             walk.filter(Files::isRegularFile)
+                .filter(p -> !Files.isSymbolicLink(p))
                 .filter(p -> isMarkdown(p.getFileName().toString()))
                 .filter(this::notHidden)
+                .limit(MAX_FILES)
                 .forEach(p -> {
                     try {
+                        long size = Files.size(p);
+                        if (size > MAX_FILE_BYTES) {
+                            ImporterItem err = new ImporterItem();
+                            err.setSource("dir");
+                            err.setOrigin(root.relativize(p).toString());
+                            err.setError("文件超过大小上限 " + MAX_FILE_BYTES + " 字节，已跳过");
+                            items.add(err);
+                            return;
+                        }
                         String text = Files.readString(p, StandardCharsets.UTF_8);
                         String rel = root.relativize(p).toString();
                         items.add(Notes.toItem("dir", rel, p.getFileName().toString(), text));
+                        count[0]++;
                     } catch (IOException e) {
                         ImporterItem err = new ImporterItem();
                         err.setSource("dir");
-                        err.setOrigin(p.toString());
+                        err.setOrigin(root.relativize(p).toString());
                         err.setError("读取失败：" + e.getMessage());
                         items.add(err);
                     }
@@ -128,9 +201,15 @@ public class ImporterEndpoint implements CustomEndpoint {
         } catch (IOException e) {
             ImporterItem err = new ImporterItem();
             err.setSource("dir");
-            err.setOrigin(dir);
+            err.setOrigin(sub);
             err.setError("遍历目录失败：" + e.getMessage());
             items.add(err);
+        }
+        if (count[0] >= MAX_FILES) {
+            ImporterItem note = new ImporterItem();
+            note.setSource("dir");
+            note.setError("已达到单次扫描文件数上限 " + MAX_FILES + "，其余文件未收录");
+            items.add(note);
         }
         return items;
     }

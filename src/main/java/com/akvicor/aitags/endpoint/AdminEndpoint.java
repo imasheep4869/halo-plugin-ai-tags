@@ -27,6 +27,7 @@ import run.halo.app.extension.ListOptions;
 import run.halo.app.extension.ReactiveExtensionClient;
 import run.halo.app.plugin.extensionpoint.ExtensionGetter;
 
+import com.akvicor.aitags.security.TaskRegistry;
 import com.akvicor.aitags.service.CategoryAssignService;
 import com.akvicor.aitags.service.CategoryDescriptionService;
 import com.akvicor.aitags.service.CategoryRecategorizeService;
@@ -50,6 +51,7 @@ public class AdminEndpoint implements CustomEndpoint {
     private final TagGenerationService tagService;
     private final CategoryRecategorizeService recategorizeService;
     private final CategoryDescriptionService descriptionService;
+    private final TaskRegistry taskRegistry;
 
     /** 实时进度表：key 为文章 name，value 为含 cover/summary/category/tag 四维状态的明细。 */
     private final Map<String, Map<String, Object>> progress = new ConcurrentHashMap<>();
@@ -61,7 +63,8 @@ public class AdminEndpoint implements CustomEndpoint {
                          TagGenerationService tagService,
                          PostContentService postContentService,
                          ExtensionGetter extensionGetter,
-                         TagSettingService settingService) {
+                         TagSettingService settingService,
+                         TaskRegistry taskRegistry) {
         this.client = client;
         this.coverService = coverService;
         this.summaryService = summaryService;
@@ -69,6 +72,7 @@ public class AdminEndpoint implements CustomEndpoint {
         CategoryAssignService assignService = new CategoryAssignService(client, extensionGetter, settingService);
         this.recategorizeService = new CategoryRecategorizeService(client, postContentService, assignService);
         this.descriptionService = new CategoryDescriptionService(client, extensionGetter, settingService);
+        this.taskRegistry = taskRegistry;
     }
 
     @Override
@@ -161,11 +165,12 @@ public class AdminEndpoint implements CustomEndpoint {
                     }
                 }
                 backfillRunning = true;
-                Flux.fromIterable(pendingPosts)
+                Mono<Void> pipeline = Flux.fromIterable(pendingPosts)
                     .flatMap(this::processPostLive, 3)
-                    .doOnComplete(() -> backfillRunning = false)
-                    .doOnError(e -> backfillRunning = false)
-                    .subscribe();
+                    .then()
+                    .doOnTerminate(() -> backfillRunning = false);
+                // 订阅登记到任务注册表，插件禁用 / 卸载时统一取消
+                taskRegistry.subscribe(pipeline, v -> { }, e -> { });
                 return ServerResponse.ok().bodyValue(Map.of(
                     "started", true,
                     "total", posts.size(),

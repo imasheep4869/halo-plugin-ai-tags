@@ -7,9 +7,6 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -36,7 +33,11 @@ import org.springframework.util.StringUtils;
 
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 import reactor.util.retry.Retry;
+
+import com.akvicor.aitags.security.SafeHttp;
+import com.akvicor.aitags.security.TaskRegistry;
 import run.halo.aifoundation.AiModelService;
 import run.halo.aifoundation.image.GenerateImageRequest;
 import run.halo.aifoundation.image.GenerateImageResult;
@@ -70,33 +71,36 @@ public class CoverGenerationService {
     /** 压缩输出 JPEG 质量。 */
     private static final float COVER_QUALITY = 0.82f;
 
-    private static final HttpClient HTTP_CLIENT = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(10))
-        .build();
+    /** 封面下载字节上限（10 MB）。 */
+    private static final long MAX_IMAGE_BYTES = 10L * 1024 * 1024;
 
     private final ReactiveExtensionClient client;
     private final PostContentService postContentService;
     private final ExtensionGetter extensionGetter;
     private final AttachmentService attachmentService;
     private final TagSettingService settingService;
+    private final TaskRegistry taskRegistry;
 
     public CoverGenerationService(ReactiveExtensionClient client,
                                   PostContentService postContentService,
                                   ExtensionGetter extensionGetter,
                                   AttachmentService attachmentService,
-                                  TagSettingService settingService) {
+                                  TagSettingService settingService,
+                                  TaskRegistry taskRegistry) {
         this.client = client;
         this.postContentService = postContentService;
         this.extensionGetter = extensionGetter;
         this.attachmentService = attachmentService;
         this.settingService = settingService;
+        this.taskRegistry = taskRegistry;
     }
 
     /**
      * 文章发布后异步触发，不阻塞发布流程。
      */
     public void onPublished(String postName) {
-        backfillOne(postName).subscribe(
+        taskRegistry.subscribe(
+            backfillOne(postName),
             ok -> log.info("文章 [{}] 封面处理完成：{}", postName, ok.get("status")),
             err -> log.error("文章 [{}] 封面生成失败", postName, err)
         );
@@ -237,10 +241,11 @@ public class CoverGenerationService {
 
         Mono<byte[]> bytesMono;
         if (file.isUrl() && StringUtils.hasText(file.getUrl())) {
-            // uploadFromUrl 受远程主机白名单限制，这里先下载为字节，再走字节上传
-            bytesMono = Mono.fromCallable(() -> downloadBytes(URI.create(file.getUrl())));
+            // 走受控安全客户端：地址校验、重定向逐跳校验、大小与超时限制，异步非阻塞下载
+            bytesMono = SafeHttp.fetchBytes(file.getUrl(), (int) MAX_IMAGE_BYTES);
         } else if (file.isBase64() && StringUtils.hasText(file.getBase64())) {
-            bytesMono = Mono.fromCallable(() -> decodeBase64(file.getBase64()));
+            bytesMono = Mono.fromCallable(() -> decodeBase64(file.getBase64()))
+                .subscribeOn(Schedulers.boundedElastic());
         } else {
             return Mono.error(new IllegalStateException("生成的图片既不是 URL 也不是 Base64"));
         }
@@ -248,7 +253,9 @@ public class CoverGenerationService {
         DataBufferFactory factory = new DefaultDataBufferFactory();
         Authentication authentication = buildAuthentication(post.getSpec() == null ? null : post.getSpec().getOwner());
         return bytesMono
-            .map(this::compressCover)
+            // ImageIO / 缩略图处理为阻塞 CPU 操作，安排到 boundedElastic，不占用事件循环线程
+            .flatMap(bytes -> Mono.fromCallable(() -> compressCover(bytes))
+                .subscribeOn(Schedulers.boundedElastic()))
             .flatMap(cover -> {
                 MediaType mediaType = cover.convertedJpeg()
                     ? MediaType.IMAGE_JPEG
@@ -309,18 +316,6 @@ public class CoverGenerationService {
         String name = StringUtils.hasText(owner) ? owner : "system";
         return new UsernamePasswordAuthenticationToken(name, "",
             List.of(new SimpleGrantedAuthority("ROLE_USER")));
-    }
-
-    private byte[] downloadBytes(URI uri) throws IOException, InterruptedException {
-        HttpRequest request = HttpRequest.newBuilder(uri)
-            .timeout(Duration.ofSeconds(20))
-            .GET()
-            .build();
-        HttpResponse<byte[]> response = HTTP_CLIENT.send(request, HttpResponse.BodyHandlers.ofByteArray());
-        if (response.statusCode() / 100 != 2) {
-            throw new IOException("下载封面图失败，HTTP " + response.statusCode());
-        }
-        return response.body();
     }
 
     private Mono<Void> writeCover(String postName, Attachment attachment) {

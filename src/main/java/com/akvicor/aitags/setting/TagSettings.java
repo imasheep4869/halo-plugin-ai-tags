@@ -45,6 +45,9 @@ public class TagSettings {
     /** AI 简介字数上限（字），生成与截断均按此值。 */
     private Integer summaryMaxLength;
 
+    /** 服务器目录扫描允许的笔记根目录绝对路径；为空则禁用服务器目录扫描。 */
+    private String notesRootDir;
+
     public String getModelName() {
         return modelName;
     }
@@ -131,5 +134,13 @@ public class TagSettings {
 
     public void setSummaryMaxLength(Integer summaryMaxLength) {
         this.summaryMaxLength = summaryMaxLength;
+    }
+
+    public String getNotesRootDir() {
+        return notesRootDir;
+    }
+
+    public void setNotesRootDir(String notesRootDir) {
+        this.notesRootDir = notesRootDir;
     }
 }

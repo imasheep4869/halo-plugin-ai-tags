@@ -32,6 +32,7 @@ import run.halo.app.extension.ReactiveExtensionClient;
 import run.halo.app.extension.Ref;
 import run.halo.app.plugin.extensionpoint.ExtensionGetter;
 
+import com.akvicor.aitags.security.HtmlSanitizer;
 import com.akvicor.aitags.service.AssignContext;
 import com.akvicor.aitags.service.CategoryAssignService;
 import com.akvicor.aitags.service.OutlineExtractor;
@@ -99,6 +100,8 @@ public class ImporterService {
     }
 
     private Mono<Map<String, Object>> importOne(ImporterItem item, Options options, Map<String, Post> existing) {
+        // 落库前对前端回传的 HTML 做白名单清洗，剥离脚本、事件属性与危险协议。
+        item.setContent(HtmlSanitizer.sanitize(item.getContent()));
         String title = StringUtils.hasText(item.getTitle()) ? item.getTitle().trim() : "";
         if (!StringUtils.hasText(title)) {
             return Mono.just(detail(item, "failed", "缺少标题（frontmatter title 或文件名）"));
@@ -152,28 +155,56 @@ public class ImporterService {
                 }));
     }
 
-    /** 更新已有文章：基于现有 base 快照生成新的 head 快照，再回写 Post 元数据与快照引用。 */
+    /**
+     * 更新已有文章：基于现有 base 快照生成新的 head 快照，再回写 Post 元数据与快照引用。
+     *
+     * <p>字段级保留：笔记未提供的封面、简介、分类、标签保持现有值，不被清空或替换；
+     * 仅覆盖笔记明确给出的字段。发布状态同步写入 {@code spec.publish}，勾选直接发布时
+     * 把新的 head 快照设为 release 快照。</p>
+     */
     private Mono<Post> updatePost(Post found, ImporterItem item, String slug, boolean publish, String owner,
         List<String> cats, List<String> tags) {
         String baseName = found.getSpec().getBaseSnapshot();
         String headName = found.getSpec().getHeadSnapshot();
+        boolean hasCategoryInput = item.getCategories() != null && !item.getCategories().isEmpty();
+        boolean hasTagInput = item.getTags() != null && !item.getTags().isEmpty();
         return updateSnapshot(Ref.of(found), baseName, headName, owner, item)
             .flatMap(next -> {
                 String nextName = next.getMetadata().getName();
                 return updateLatest(Post.class, found.getMetadata().getName(), latest -> {
                     Post.PostSpec spec = latest.getSpec();
-                    spec.setTitle(StringUtils.hasText(item.getTitle()) ? item.getTitle().trim() : spec.getTitle());
+                    if (StringUtils.hasText(item.getTitle())) {
+                        spec.setTitle(item.getTitle().trim());
+                    }
                     spec.setSlug(slug);
-                    spec.setCover(StringUtils.hasText(item.getCover()) ? item.getCover() : "");
-                    Post.Excerpt excerpt = new Post.Excerpt();
-                    excerpt.setRaw(StringUtils.hasText(item.getExcerpt()) ? item.getExcerpt() : "");
-                    excerpt.setAutoGenerate(Boolean.FALSE);
-                    spec.setExcerpt(excerpt);
-                    spec.setCategories(cats);
-                    spec.setTags(tags);
+                    // 封面：未提供则保留现有
+                    if (StringUtils.hasText(item.getCover())) {
+                        spec.setCover(item.getCover());
+                    }
+                    // 简介：未提供则保留现有摘录
+                    if (StringUtils.hasText(item.getExcerpt())) {
+                        Post.Excerpt excerpt = new Post.Excerpt();
+                        excerpt.setRaw(item.getExcerpt());
+                        excerpt.setAutoGenerate(Boolean.FALSE);
+                        spec.setExcerpt(excerpt);
+                    }
+                    // 分类 / 标签：笔记明确给出才覆盖，否则保留现有
+                    if (hasCategoryInput) {
+                        spec.setCategories(cats);
+                    }
+                    if (hasTagInput) {
+                        spec.setTags(tags);
+                    }
                     spec.setHeadSnapshot(nextName);
+                    // 同步发布状态；直接发布时把新 head 提升为 release 快照并记录发布时间；
+                    // 转为草稿时清空发布快照引用与发布时间，避免草稿仍挂着已发布快照。
+                    spec.setPublish(publish);
                     if (publish) {
                         spec.setReleaseSnapshot(nextName);
+                        spec.setPublishTime(Instant.now());
+                    } else {
+                        spec.setReleaseSnapshot(null);
+                        spec.setPublishTime(null);
                     }
                 });
             });
@@ -205,6 +236,9 @@ public class ImporterService {
         spec.setDeleted(Boolean.FALSE);
         spec.setPinned(Boolean.FALSE);
         spec.setPublish(publish);
+        if (publish) {
+            spec.setPublishTime(Instant.now());
+        }
         post.setSpec(spec);
         return post;
     }

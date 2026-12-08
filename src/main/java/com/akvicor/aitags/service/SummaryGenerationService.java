@@ -22,6 +22,7 @@ import run.halo.app.core.extension.content.Post;
 import run.halo.app.extension.ReactiveExtensionClient;
 import run.halo.app.plugin.extensionpoint.ExtensionGetter;
 
+import com.akvicor.aitags.security.TaskRegistry;
 import com.akvicor.aitags.setting.TagSettings;
 import com.akvicor.aitags.setting.TagSettingService;
 
@@ -49,22 +50,26 @@ public class SummaryGenerationService {
     private final PostContentService postContentService;
     private final ExtensionGetter extensionGetter;
     private final TagSettingService settingService;
+    private final TaskRegistry taskRegistry;
 
     public SummaryGenerationService(ReactiveExtensionClient client,
                                    PostContentService postContentService,
                                    ExtensionGetter extensionGetter,
-                                   TagSettingService settingService) {
+                                   TagSettingService settingService,
+                                   TaskRegistry taskRegistry) {
         this.client = client;
         this.postContentService = postContentService;
         this.extensionGetter = extensionGetter;
         this.settingService = settingService;
+        this.taskRegistry = taskRegistry;
     }
 
     /**
      * 文章发布后异步触发，不阻塞发布流程。
      */
     public void onPublished(String postName) {
-        backfillOne(postName).subscribe(
+        taskRegistry.subscribe(
+            backfillOne(postName),
             ok -> log.info("文章 [{}] AI 简介处理完成：{}", postName, ok.get("status")),
             err -> log.error("文章 [{}] AI 简介生成失败", postName, err)
         );

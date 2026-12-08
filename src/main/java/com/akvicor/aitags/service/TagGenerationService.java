@@ -36,6 +36,7 @@ import run.halo.aifoundation.chat.GenerateTextRequest;
 import run.halo.aifoundation.chat.GenerateTextResult;
 import run.halo.aifoundation.chat.LanguageModel;
 
+import com.akvicor.aitags.security.TaskRegistry;
 import com.akvicor.aitags.setting.TagSettings;
 import com.akvicor.aitags.setting.TagSettingService;
 
@@ -65,22 +66,26 @@ public class TagGenerationService {
     private final PostContentService postContentService;
     private final ExtensionGetter extensionGetter;
     private final TagSettingService settingService;
+    private final TaskRegistry taskRegistry;
 
     public TagGenerationService(ReactiveExtensionClient client,
                                 PostContentService postContentService,
                                 ExtensionGetter extensionGetter,
-                                TagSettingService settingService) {
+                                TagSettingService settingService,
+                                TaskRegistry taskRegistry) {
         this.client = client;
         this.postContentService = postContentService;
         this.extensionGetter = extensionGetter;
         this.settingService = settingService;
+        this.taskRegistry = taskRegistry;
     }
 
     /**
      * 文章发布后异步触发，不阻塞发布流程。
      */
     public void onPublished(String postName) {
-        backfillOne(postName).subscribe(
+        taskRegistry.subscribe(
+            backfillOne(postName),
             ok -> log.info("文章 [{}] 自动标签完成", postName),
             err -> log.error("文章 [{}] 自动标签失败", postName, err)
         );

@@ -1,10 +1,6 @@
 package com.akvicor.aitags.importer;
 
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -15,21 +11,27 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import com.akvicor.aitags.security.SafeHttp;
+
 /**
- * 远程来源扫描：单篇 Markdown 直链、RSS / Atom 订阅、GitHub 仓库目录、WebDAV。
- * 后端发起请求，不受浏览器 CORS 限制；抓取失败的条目带 error 返回，不中断整体扫描。
+ * 远程来源扫描：单篇 Markdown 直链、RSS / Atom 订阅、GitHub 仓库目录。
+ *
+ * <p>出站请求统一走 {@link SafeHttp}：协议与目标地址校验、手动重定向跟随并逐跳校验、
+ * 响应大小与超时限制；网络读取为异步非阻塞。抓取失败的条目带 error 返回，不中断整体扫描。</p>
  */
 @Component
 public class RemoteScanner {
 
     private static final Logger log = LoggerFactory.getLogger(RemoteScanner.class);
 
-    private static final HttpClient CLIENT = HttpClient.newBuilder()
-        .connectTimeout(Duration.ofSeconds(10))
-        .followRedirects(HttpClient.Redirect.NORMAL)
-        .build();
+    /** 单个文本响应的最大字节数（2 MB）。 */
+    private static final int MAX_TEXT_BYTES = 2 * 1024 * 1024;
+
+    /** GitHub 仓库逐篇抓取的并发上限。 */
+    private static final int GIT_FETCH_CONCURRENCY = 2;
 
     private static final Pattern ITEM_RSS = Pattern.compile("<item[\\s>].*?</item>", Pattern.DOTALL);
     private static final Pattern ITEM_ATOM = Pattern.compile("<entry[\\s>].*?</entry>", Pattern.DOTALL);
@@ -38,19 +40,21 @@ public class RemoteScanner {
     private static final Pattern LINK_TEXT = Pattern.compile("<link[^>]*>(.*?)</link>", Pattern.DOTALL);
     private static final Pattern DESC = Pattern.compile("<(?:description|summary|content:encoded|content)[^>]*>(.*?)</(?:description|summary|content:encoded|content)>", Pattern.DOTALL);
     private static final Pattern GITHUB = Pattern.compile("github\\.com/([^/]+)/([^/]+)(?:/tree/([^/]+)(?:/(.+))?)?");
+    private static final Pattern GIT_PATH = Pattern.compile("\"path\"\\s*:\\s*\"([^\"]+\\.md)\"");
 
     public Mono<List<ImporterItem>> scan(String type, String url) {
         if (!StringUtils.hasText(url)) {
             return Mono.error(new IllegalArgumentException("远程地址为空"));
         }
         String kind = type == null ? "url" : type.toLowerCase();
-        return Mono.fromCallable(() -> switch (kind) {
+        Mono<List<ImporterItem>> scanned = switch (kind) {
             case "url" -> scanDirect(url);
             case "rss", "atom" -> scanFeed(url);
             case "git", "github" -> scanGit(url);
-            case "webdav" -> List.of(unsupported("WebDAV 列举将在后续版本支持：" + url));
-            default -> List.of(unsupported("不支持的远程来源类型：" + kind));
-        }).onErrorResume(e -> {
+            case "webdav" -> Mono.just(List.of(unsupported("WebDAV 列举将在后续版本支持：" + url)));
+            default -> Mono.just(List.of(unsupported("不支持的远程来源类型：" + kind)));
+        };
+        return scanned.onErrorResume(e -> {
             log.warn("远程扫描失败 [{}] {}: {}", kind, url, e.getMessage());
             ImporterItem err = new ImporterItem();
             err.setSource("remote");
@@ -60,14 +64,17 @@ public class RemoteScanner {
         });
     }
 
-    private List<ImporterItem> scanDirect(String url) throws Exception {
-        String text = fetchText(url);
-        String fileName = fileNameFromUrl(url);
-        return List.of(Notes.toItem("remote", url, fileName, text));
+    private Mono<List<ImporterItem>> scanDirect(String url) {
+        return SafeHttp.fetchText(url, MAX_TEXT_BYTES)
+            .map(text -> List.of(Notes.toItem("remote", url, fileNameFromUrl(url), text)));
     }
 
-    private List<ImporterItem> scanFeed(String url) throws Exception {
-        String xml = fetchText(url);
+    private Mono<List<ImporterItem>> scanFeed(String url) {
+        return SafeHttp.fetchText(url, MAX_TEXT_BYTES)
+            .map(this::parseFeed);
+    }
+
+    private List<ImporterItem> parseFeed(String xml) {
         List<ImporterItem> items = new ArrayList<>();
         Matcher matcher = ITEM_RSS.matcher(xml);
         boolean found = matcher.find();
@@ -94,10 +101,10 @@ public class RemoteScanner {
         return items;
     }
 
-    private List<ImporterItem> scanGit(String url) throws Exception {
+    private Mono<List<ImporterItem>> scanGit(String url) {
         Matcher m = GITHUB.matcher(url);
         if (!m.find()) {
-            return List.of(unsupported("暂只识别 GitHub 仓库地址：" + url));
+            return Mono.just(List.of(unsupported("暂只识别 GitHub 仓库地址：" + url)));
         }
         String owner = m.group(1);
         String repo = m.group(2);
@@ -105,40 +112,34 @@ public class RemoteScanner {
         String basePath = m.group(4) == null ? "" : m.group(4).trim();
 
         String api = "https://api.github.com/repos/" + owner + "/" + repo + "/git/trees/" + branch + "?recursive=1";
-        String tree = fetchText(api);
-        List<ImporterItem> items = new ArrayList<>();
-        Matcher pathMatcher = Pattern.compile("\"path\"\\s*:\\s*\"([^\"]+\\.md)\"").matcher(tree);
-        while (pathMatcher.find()) {
-            String path = pathMatcher.group(1);
-            if (StringUtils.hasText(basePath) && !path.startsWith(basePath + "/")) {
-                continue;
-            }
-            String rawUrl = "https://raw.githubusercontent.com/" + owner + "/" + repo + "/" + branch + "/" + path;
-            try {
-                String text = fetchText(rawUrl);
-                items.add(Notes.toItem("remote", rawUrl, fileNameFromPath(path), text));
-            } catch (Exception e) {
+        return SafeHttp.fetchText(api, MAX_TEXT_BYTES)
+            .flatMap(tree -> {
+                List<String> paths = new ArrayList<>();
+                Matcher pathMatcher = GIT_PATH.matcher(tree);
+                while (pathMatcher.find()) {
+                    String path = pathMatcher.group(1);
+                    if (StringUtils.hasText(basePath) && !path.startsWith(basePath + "/")) {
+                        continue;
+                    }
+                    paths.add(path);
+                }
+                return Flux.fromIterable(paths)
+                    .flatMap(path -> fetchGitItem(owner, repo, branch, path), GIT_FETCH_CONCURRENCY)
+                    .collectList();
+            });
+    }
+
+    private Mono<ImporterItem> fetchGitItem(String owner, String repo, String branch, String path) {
+        String rawUrl = "https://raw.githubusercontent.com/" + owner + "/" + repo + "/" + branch + "/" + path;
+        return SafeHttp.fetchText(rawUrl, MAX_TEXT_BYTES)
+            .map(text -> Notes.toItem("remote", rawUrl, fileNameFromPath(path), text))
+            .onErrorResume(e -> {
                 ImporterItem err = new ImporterItem();
                 err.setSource("remote");
                 err.setOrigin(rawUrl);
                 err.setError("下载失败：" + e.getMessage());
-                items.add(err);
-            }
-        }
-        return items;
-    }
-
-    private String fetchText(String url) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder(URI.create(url))
-            .timeout(Duration.ofSeconds(20))
-            .header("Accept", "text/markdown, text/plain, application/xml, text/xml, */*")
-            .GET()
-            .build();
-        HttpResponse<String> response = CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
-        if (response.statusCode() / 100 != 2) {
-            throw new IllegalStateException("HTTP " + response.statusCode());
-        }
-        return response.body();
+                return Mono.just(err);
+            });
     }
 
     private String extract(Pattern pattern, String block) {

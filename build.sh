@@ -6,7 +6,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 BASE="/Users/carrot/Documents/软件开发/halo/theme-clear"
 JAR="$BASE/dev/.cache/halo.jar"
 FOUNDATION="$BASE/dev/workdir/plugins/ai-foundation-1.4.0.jar"
-VERSION="0.6.0"
+VERSION="0.6.1"
 OUT="$ROOT/out"
 CP="$ROOT/build/cp/classes:$ROOT/build/cp/lib/*"
 

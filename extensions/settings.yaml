@@ -95,3 +95,11 @@ spec:
           step: 10
           validation: 'required|number|between:40,200'
           help: 生成的简介最多保留的字数（汉字计），模型提示词与最终截断都按此上限执行。
+
+        # ---------- Markdown 导入 ----------
+        - $formkit: text
+          name: notesRootDir
+          label: 服务器目录扫描根目录
+          value: ""
+          placeholder: 服务器上笔记目录的绝对路径，如 /opt/notes/obsidian-vault
+          help: 仅「服务器目录」导入来源使用；只允许扫描该目录及其子目录，禁止符号链接逃逸。留空则禁用服务器目录扫描。
