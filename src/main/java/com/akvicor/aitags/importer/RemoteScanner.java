@@ -1,8 +1,13 @@
 package com.akvicor.aitags.importer;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -32,6 +37,15 @@ public class RemoteScanner {
 
     /** GitHub 仓库逐篇抓取的并发上限。 */
     private static final int GIT_FETCH_CONCURRENCY = 2;
+
+    /** GitHub 仓库单次扫描允许抓取的 Markdown 文件总数上限。 */
+    static final int MAX_GIT_FILES = 100;
+
+    /** GitHub 仓库单次扫描允许下载的累计字节上限（10 MB）。 */
+    static final long MAX_GIT_TOTAL_BYTES = 10L * 1024 * 1024;
+
+    /** GitHub 仓库单次扫描的总时长上限。 */
+    static final Duration MAX_GIT_DURATION = Duration.ofSeconds(45);
 
     private static final Pattern ITEM_RSS = Pattern.compile("<item[\\s>].*?</item>", Pattern.DOTALL);
     private static final Pattern ITEM_ATOM = Pattern.compile("<entry[\\s>].*?</entry>", Pattern.DOTALL);
@@ -113,26 +127,63 @@ public class RemoteScanner {
 
         String api = "https://api.github.com/repos/" + owner + "/" + repo + "/git/trees/" + branch + "?recursive=1";
         return SafeHttp.fetchText(api, MAX_TEXT_BYTES)
-            .flatMap(tree -> {
-                List<String> paths = new ArrayList<>();
-                Matcher pathMatcher = GIT_PATH.matcher(tree);
-                while (pathMatcher.find()) {
-                    String path = pathMatcher.group(1);
-                    if (StringUtils.hasText(basePath) && !path.startsWith(basePath + "/")) {
-                        continue;
-                    }
-                    paths.add(path);
+            .flatMap(tree -> scanGitTree(tree, owner, repo, branch, basePath,
+                rawUrl -> SafeHttp.fetchText(rawUrl, MAX_TEXT_BYTES)))
+            .timeout(MAX_GIT_DURATION);
+    }
+
+    Mono<List<ImporterItem>> scanGitTree(String tree, String owner, String repo, String branch,
+        String basePath, Function<String, Mono<String>> fetcher) {
+        List<String> paths = new ArrayList<>();
+        Matcher pathMatcher = GIT_PATH.matcher(tree);
+        boolean truncatedByCount = false;
+        while (pathMatcher.find()) {
+            String path = pathMatcher.group(1);
+            if (StringUtils.hasText(basePath) && !path.startsWith(basePath + "/")) {
+                continue;
+            }
+            if (paths.size() >= MAX_GIT_FILES) {
+                truncatedByCount = true;
+                break;
+            }
+            paths.add(path);
+        }
+        AtomicLong totalBytes = new AtomicLong(0);
+        AtomicBoolean truncatedByBytes = new AtomicBoolean(false);
+        boolean finalTruncatedByCount = truncatedByCount;
+        return Flux.fromIterable(paths)
+            .flatMap(path -> {
+                if (totalBytes.get() >= MAX_GIT_TOTAL_BYTES) {
+                    truncatedByBytes.set(true);
+                    return Mono.empty();
                 }
-                return Flux.fromIterable(paths)
-                    .flatMap(path -> fetchGitItem(owner, repo, branch, path), GIT_FETCH_CONCURRENCY)
-                    .collectList();
+                return fetchGitItem(owner, repo, branch, path, fetcher, totalBytes, truncatedByBytes);
+            }, GIT_FETCH_CONCURRENCY)
+            .collectList()
+            .map(items -> {
+                List<ImporterItem> result = new ArrayList<>(items);
+                if (finalTruncatedByCount) {
+                    result.add(unsupported("仓库 Markdown 文件数超过上限 " + MAX_GIT_FILES + "，其余文件已跳过"));
+                }
+                if (truncatedByBytes.get()) {
+                    result.add(unsupported("仓库下载总字节数超过上限 " + MAX_GIT_TOTAL_BYTES + " 字节，其余文件已跳过"));
+                }
+                return result;
             });
     }
 
-    private Mono<ImporterItem> fetchGitItem(String owner, String repo, String branch, String path) {
+    private Mono<ImporterItem> fetchGitItem(String owner, String repo, String branch, String path,
+        Function<String, Mono<String>> fetcher, AtomicLong totalBytes, AtomicBoolean truncatedByBytes) {
         String rawUrl = "https://raw.githubusercontent.com/" + owner + "/" + repo + "/" + branch + "/" + path;
-        return SafeHttp.fetchText(rawUrl, MAX_TEXT_BYTES)
-            .map(text -> Notes.toItem("remote", rawUrl, fileNameFromPath(path), text))
+        return fetcher.apply(rawUrl)
+            .flatMap(text -> {
+                long bytes = text.getBytes(StandardCharsets.UTF_8).length;
+                if (totalBytes.addAndGet(bytes) > MAX_GIT_TOTAL_BYTES) {
+                    truncatedByBytes.set(true);
+                    return Mono.empty();
+                }
+                return Mono.just(Notes.toItem("remote", rawUrl, fileNameFromPath(path), text));
+            })
             .onErrorResume(e -> {
                 ImporterItem err = new ImporterItem();
                 err.setSource("remote");

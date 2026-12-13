@@ -1,0 +1,77 @@
+plugins {
+    id 'java'
+    id 'run.halo.plugin.devtools' version '0.9.0'
+}
+
+group = findProperty('group')
+version = findProperty('version')
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation platform("run.halo.tools.platform:plugin:${haloVersion}")
+
+    compileOnly 'run.halo.app:api'
+    compileOnly "run.halo.aifoundation:api:${aiFoundationVersion}"
+    compileOnly 'org.jsoup:jsoup:1.18.3'
+
+    testImplementation 'run.halo.app:api'
+    testImplementation "run.halo.aifoundation:api:${aiFoundationVersion}"
+    testImplementation 'org.jsoup:jsoup:1.18.3'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'io.projectreactor:reactor-test'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release = 21
+    options.compilerArgs.add('-parameters')
+}
+
+test {
+    useJUnitPlatform()
+}
+
+halo {
+    version = "${haloVersion}"
+}
+
+tasks.register('buildUi', Exec) {
+    workingDir file('ui')
+    commandLine 'npm', 'run', 'build'
+    inputs.dir file('ui/src')
+    inputs.file file('ui/package.json')
+    inputs.file file('ui/vite.config.mjs')
+    outputs.dir file('ui/build/dist')
+}
+
+processResources {
+    dependsOn 'buildUi'
+    from('ui/build/dist') {
+        into 'ui'
+    }
+    filesMatching('plugin.yaml') {
+        filter { line ->
+            line.replaceFirst(/^(\s*version:\s*).*/, "\$1\"${project.version}\"")
+        }
+    }
+}
+
+jar {
+    archiveBaseName.set('ai-tags')
+    manifest {
+        attributes(
+            'Plugin-Main-Class': 'com.akvicor.aitags.AiTagsPlugin',
+            'Implementation-Title': 'plugin-ai-tags',
+            'Implementation-Version': project.version.toString()
+        )
+    }
+}

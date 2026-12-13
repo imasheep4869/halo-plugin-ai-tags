@@ -2,6 +2,7 @@
 *.jar
 build/
 out/
+.gradle/
 ui/node_modules/
 ui/build/
 

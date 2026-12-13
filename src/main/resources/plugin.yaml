@@ -8,7 +8,7 @@ metadata:
     store.halo.run/required-apps: '["app-acslk9nu"]'
 spec:
   enabled: true
-  requires: ">=2.26.0"
+  requires: ">=2.27.0"
   author:
     name: "爱吃胡萝卜"
     website: "https://github.com/imasheep4869/halo-plugin-ai-tags"

@@ -121,7 +121,7 @@ public class ImporterEndpoint implements CustomEndpoint {
             .onErrorResume(e -> ServerResponse.badRequest().bodyValue(Map.of("message", e.getMessage())));
     }
 
-    private List<ImporterItem> scanDirectory(String rootCfg, String sub) {
+    List<ImporterItem> scanDirectory(String rootCfg, String sub) {
         List<ImporterItem> items = new ArrayList<>();
         Path configured = Paths.get(rootCfg);
         if (!configured.isAbsolute()) {
@@ -133,29 +133,41 @@ public class ImporterEndpoint implements CustomEndpoint {
             return items;
         }
         Path root = configured.toAbsolutePath().normalize();
-        Path target = StringUtils.hasText(sub) ? root.resolve(sub).normalize() : root;
-
-        if (!target.startsWith(root)) {
-            ImporterItem err = new ImporterItem();
-            err.setSource("dir");
-            err.setOrigin(sub);
-            err.setError("路径超出允许的笔记根目录");
-            items.add(err);
-            return items;
-        }
-        if (Files.isSymbolicLink(root) || Files.isSymbolicLink(target)) {
-            ImporterItem err = new ImporterItem();
-            err.setSource("dir");
-            err.setOrigin(sub);
-            err.setError("禁止通过符号链接访问目录");
-            items.add(err);
-            return items;
-        }
         if (!Files.isDirectory(root)) {
             ImporterItem err = new ImporterItem();
             err.setSource("dir");
             err.setOrigin(rootCfg);
             err.setError("笔记根目录不存在或不可读：" + root);
+            items.add(err);
+            return items;
+        }
+        if (Files.isSymbolicLink(root)) {
+            ImporterItem err = new ImporterItem();
+            err.setSource("dir");
+            err.setOrigin(rootCfg);
+            err.setError("禁止通过符号链接访问根目录");
+            items.add(err);
+            return items;
+        }
+        final Path realRoot;
+        try {
+            realRoot = root.toRealPath();
+        } catch (IOException e) {
+            ImporterItem err = new ImporterItem();
+            err.setSource("dir");
+            err.setOrigin(rootCfg);
+            err.setError("解析笔记根目录真实路径失败：" + e.getMessage());
+            items.add(err);
+            return items;
+        }
+
+        Path target = StringUtils.hasText(sub) ? root.resolve(sub).normalize() : root;
+
+        if (!target.startsWith(root) || hasSymlinkSegment(root, target)) {
+            ImporterItem err = new ImporterItem();
+            err.setSource("dir");
+            err.setOrigin(sub);
+            err.setError("路径超出允许的笔记根目录或包含符号链接");
             items.add(err);
             return items;
         }
@@ -167,11 +179,30 @@ public class ImporterEndpoint implements CustomEndpoint {
             items.add(err);
             return items;
         }
+        try {
+            Path realTarget = target.toRealPath();
+            if (!realTarget.startsWith(realRoot)) {
+                ImporterItem err = new ImporterItem();
+                err.setSource("dir");
+                err.setOrigin(sub);
+                err.setError("目标真实路径超出允许的笔记根目录");
+                items.add(err);
+                return items;
+            }
+        } catch (IOException e) {
+            ImporterItem err = new ImporterItem();
+            err.setSource("dir");
+            err.setOrigin(sub);
+            err.setError("解析目标目录真实路径失败：" + e.getMessage());
+            items.add(err);
+            return items;
+        }
 
         int[] count = {0};
         try (Stream<Path> walk = Files.walk(target, MAX_DEPTH)) {
             walk.filter(Files::isRegularFile)
-                .filter(p -> !Files.isSymbolicLink(p))
+                .filter(p -> !hasSymlinkSegment(root, p))
+                .filter(p -> isInsideRealRoot(p, realRoot))
                 .filter(p -> isMarkdown(p.getFileName().toString()))
                 .filter(this::notHidden)
                 .limit(MAX_FILES)
@@ -212,6 +243,36 @@ public class ImporterEndpoint implements CustomEndpoint {
             items.add(note);
         }
         return items;
+    }
+
+    /** 检查从 root 到 path 的每一级目录与最终路径本身是否包含符号链接。 */
+    private static boolean hasSymlinkSegment(Path root, Path path) {
+        if (!path.startsWith(root)) {
+            return true;
+        }
+        if (Files.isSymbolicLink(root)) {
+            return true;
+        }
+        Path current = root;
+        for (Path part : root.relativize(path)) {
+            if (part.toString().isEmpty()) {
+                continue;
+            }
+            current = current.resolve(part);
+            if (Files.isSymbolicLink(current)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 校验解析符号链接后的真实路径仍严格位于真实根目录之内。 */
+    private static boolean isInsideRealRoot(Path path, Path realRoot) {
+        try {
+            return path.toRealPath().startsWith(realRoot);
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private boolean isMarkdown(String name) {

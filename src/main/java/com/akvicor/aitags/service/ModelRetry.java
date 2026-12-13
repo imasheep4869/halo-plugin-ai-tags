@@ -1,12 +1,14 @@
 package com.akvicor.aitags.service;
 
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.concurrent.TimeoutException;
 
+import org.springframework.web.reactive.function.client.WebClientResponseException;
+
 import reactor.core.publisher.Mono;
 import reactor.util.retry.Retry;
-import run.halo.aifoundation.provider.transport.ProviderHttpException;
 
 /**
  * 模型调用的瞬时错误退避重试。
@@ -41,12 +43,39 @@ public final class ModelRetry {
     private static boolean isRetryable(Throwable err) {
         Throwable cause = err;
         while (cause != null) {
-            if (cause instanceof ProviderHttpException http) {
-                int statusCode = http.getStatusCode();
+            if (cause instanceof WebClientResponseException webEx) {
+                int code = webEx.getStatusCode().value();
+                return code == 429 || code >= 500;
+            }
+            if (cause instanceof IOException || cause instanceof TimeoutException) {
+                return true;
+            }
+            Integer statusCode = extractStatusCode(cause);
+            if (statusCode != null) {
                 return statusCode == 429 || statusCode >= 500;
             }
             cause = cause.getCause();
         }
-        return err instanceof IOException || err instanceof TimeoutException;
+        return false;
+    }
+
+    /**
+     * 兼容 ai-foundation 内部传输异常（如 ProviderHttpException）的状态码读取，
+     * 避免编译期耦合插件内部实现类。
+     */
+    private static Integer extractStatusCode(Throwable cause) {
+        if (!cause.getClass().getName().endsWith("ProviderHttpException")) {
+            return null;
+        }
+        try {
+            Method m = cause.getClass().getMethod("getStatusCode");
+            Object val = m.invoke(cause);
+            if (val instanceof Number num) {
+                return num.intValue();
+            }
+        } catch (ReflectiveOperationException ignored) {
+            // 忽略反射异常，按不可重试处理
+        }
+        return null;
     }
 }

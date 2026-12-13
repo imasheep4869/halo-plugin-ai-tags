@@ -1,9 +1,9 @@
 # AI 文章助手（ai-tags）
 
-面向 Halo 2.26+ 的文章智能助手插件：文章发布时自动提炼标签、补齐封面与简介；后台可批量补齐标签 / 封面 / 简介 / 分类归类与分类描述；内置 Markdown 导入面板，支持从本地文件夹、服务器目录、远程链接扫描笔记并批量导入为文章，分类与标签自动创建。
+面向 Halo 2.27+ 的文章智能助手插件：文章发布时自动提炼标签、补齐封面与简介；后台可批量补齐标签 / 封面 / 简介 / 分类归类与分类描述；内置 Markdown 导入面板，支持从本地文件夹、服务器目录、远程链接扫描笔记并批量导入为文章，分类与标签自动创建。
 
 - 插件内部 ID：`ai-tags`
-- 当前版本：`0.6.1`
+- 当前版本：`0.6.2`
 - 协议：GPL-3.0
 - 作者：爱吃胡萝卜
 - 仓库：https://github.com/imasheep4869/halo-plugin-ai-tags
@@ -65,16 +65,16 @@
 
 ## 安全与稳定性说明
 
-- **出站请求 SSRF 防护**：远程直链 / RSS / GitHub 抓取与封面下载统一走受控出站客户端，仅允许 `http` / `https`；每次发起请求及每次跟随重定向后，都重新校验目标地址，拒绝回环、未指定本地、链路本地、组播、内网私有、IPv6 本地单播及云元数据等特殊用途地址；限制响应大小、连接与读取超时，封面上传走 Halo 附件服务接口。
-- **导入内容 XSS 防护**：前端 Markdown 渲染关闭内嵌原始 HTML；服务端落库前对文章 HTML 做白名单清洗（jsoup Safelist），剥离脚本、事件属性、内联事件、iframe、SVG 嵌入与危险协议链接，并附一组可本地运行的 XSS 回归用例。
-- **服务器目录扫描沙箱**：仅扫描配置的笔记根目录及其子目录；根目录必须是绝对路径，拒绝根目录外路径与符号链接逃逸，限制文件数量、单文件大小与递归深度。
+- **出站请求 SSRF 与流式上限防护**：远程直链 / RSS / GitHub 抓取与封面下载统一走受控出站客户端，仅允许 `http` / `https`；每次发起请求及每次跟随重定向后，校验目标地址并固定已校验 IP，消除 DNS 重绑定窗口，拒绝回环、未指定本地、链路本地、组播、内网私有、CGNAT/保留段、IPv4-mapped IPv6、IPv6 本地单播及云元数据（含 `169.254.169.254`、阿里云 `100.100.100.200` 等）地址；响应体采用流式分块累计读取并在超限时立即中止，GitHub 仓库扫描另设文件总数（100）、总字节（10 MB）与总时长（45s）上限；封面上传走 Halo 附件服务接口。
+- **导入内容 XSS 防护**：前端 Markdown 渲染关闭内嵌原始 HTML；服务端落库前对文章 HTML 做白名单清洗（jsoup Safelist），剥离脚本、事件属性、内联事件、iframe、SVG 嵌入与危险协议链接，并附单元测试覆盖。
+- **服务器目录扫描沙箱**：仅扫描配置的笔记根目录及其子目录；根目录必须是绝对路径，逐级校验路径段不含符号链接并验证 `toRealPath()` 严格位于真实根目录之内，限制文件数量、单文件大小与递归深度。
 - **阻塞操作隔离**：目录遍历、文件读取、Base64 解码与图片压缩等阻塞操作安排在 `boundedElastic` 调度，出站 HTTP 为异步非阻塞，并设置超时、大小与并发上限，避免阻塞 WebFlux 请求线程。
 - **覆盖更新字段保留**：更新已有文章时，笔记未提供的封面、简介、分类、标签保持原值，不被清空或替换；发布状态同步写入 `spec.publish` 与发布时间，转草稿时清理发布快照引用。
 - **任务生命周期**：后台异步补齐任务统一登记到任务注册表，插件禁用、卸载或上下文关闭时统一取消在途订阅，停止后不再写入文章。
 
 ## 环境要求
 
-- Halo `>=2.26.0`
+- Halo `>=2.27.0`
 - JDK 21（后端编译 / 运行）
 - Node.js 18+（仅前端构建需要）
 
@@ -115,40 +115,36 @@
 
 ## 本地开发与构建
 
-### 前端产物
+### 标准构建打包
 
 ```bash
 cd ui
 npm install --legacy-peer-deps
-npm run build
+cd ..
+./gradlew clean build
 ```
 
-构建产物输出到 `ui/build/dist/`（含 `ui-plugin.json`）。缺少该产物时后端打包会直接退出。
-
-### 后端编译打包
-
-```bash
-./build.sh
-```
-
-脚本会：首次自动解压 Halo 与底座依赖到 `build/cp/`；用 `javac --release 21` 编译后端；拷贝清单、配置、前端产物；最终在工程根目录生成 `ai-tags-<版本>.jar`。
-
-> 脚本内 Halo jar 与底座 jar 路径指向本地 `theme-clear/dev/` 工作目录，首次编译前请确认对应依赖在位。
+或直接运行 `./build.sh`（首次会自动安装前端依赖并执行 `./gradlew clean build`）。构建产物输出到 `build/libs/ai-tags-<版本>.jar`，组件索引 `META-INF/plugin-components.idx` 与版本号均在构建期自动生成。
 
 ## 目录结构
 
 ```
 plugin-ai-tags/
-├── plugin.yaml              # 插件元信息清单
-├── extensions/settings.yaml # 后台设置表单
-├── manifest/META-INF/       # 清单与组件索引
-├── src/main/java/com/akvicor/aitags/
-│   ├── AiTagsPlugin.java    # 插件入口
-│   ├── endpoint/            # 后台自定义端点
-│   ├── listener/            # 发布 / 更新事件监听
-│   ├── service/             # 标签、封面、简介、归类、描述、重试等服务
-│   ├── setting/             # 设置读取与配置 POJO
-│   └── importer/            # Markdown 导入与远程扫描
+├── build.gradle             # Gradle 构建配置（单一版本来源与组件索引生成）
+├── gradle.properties        # 版本号与依赖版本定义
+├── src/main/
+│   ├── java/com/akvicor/aitags/
+│   │   ├── AiTagsPlugin.java    # 插件入口
+│   │   ├── endpoint/            # 后台自定义端点
+│   │   ├── listener/            # 发布 / 更新事件监听
+│   │   ├── security/            # SSRF、XSS、任务生命周期等安全组件
+│   │   ├── service/             # 标签、封面、简介、归类、描述、重试等服务
+│   │   ├── setting/             # 设置读取与配置 POJO
+│   │   └── importer/            # Markdown 导入与远程扫描
+│   └── resources/
+│       ├── plugin.yaml          # 插件元信息清单
+│       ├── icon.png             # 插件图标
+│       └── extensions/          # 后台设置表单
 └── ui/                      # 前端面板（Vue 3 + Vite）
 ```
 
