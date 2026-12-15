@@ -32,6 +32,7 @@ import com.akvicor.aitags.service.CategoryAssignService;
 import com.akvicor.aitags.service.CategoryDescriptionService;
 import com.akvicor.aitags.service.CategoryRecategorizeService;
 import com.akvicor.aitags.service.CoverGenerationService;
+import com.akvicor.aitags.service.PostFieldGeneration;
 import com.akvicor.aitags.service.SummaryGenerationService;
 import com.akvicor.aitags.service.TagGenerationService;
 import com.akvicor.aitags.setting.TagSettingService;
@@ -250,8 +251,7 @@ public class AdminEndpoint implements CustomEndpoint {
     }
 
     private boolean hasTags(Post post) {
-        List<String> tags = post.getSpec().getTags();
-        return tags != null && !tags.isEmpty();
+        return !tagService.missing(post.getSpec());
     }
 
     private Map<String, Object> skipStatus(String message) {
@@ -340,11 +340,11 @@ public class AdminEndpoint implements CustomEndpoint {
             .flatMap(report -> ServerResponse.ok().bodyValue(report));
     }
 
-    /** 单篇补齐标签：对指定文章重新提炼并与原有标签合并去重回写。 */
+    /** 单篇补齐标签：只处理没有标签的文章。 */
     private Mono<ServerResponse> backfillTagOne(ServerRequest request) {
         String name = request.pathVariable("name");
         return client.fetch(Post.class, name)
-            .filter(this::isPublished)
+            .filter(PostFieldGeneration::isPublished)
             .flatMap(post -> tagService.backfillOne(name)
                 .map(detail -> {
                     Map<String, Object> d = new HashMap<>(detail);
@@ -359,8 +359,7 @@ public class AdminEndpoint implements CustomEndpoint {
     private Mono<Map<String, Object>> tagBackfillDetail(Post post) {
         String name = post.getMetadata().getName();
         String title = post.getSpec().getTitle();
-        boolean hasTags = post.getSpec().getTags() != null && !post.getSpec().getTags().isEmpty();
-        if (hasTags) {
+        if (hasTags(post)) {
             Map<String, Object> d = new HashMap<>();
             d.put("name", name);
             d.put("title", title);
@@ -414,12 +413,14 @@ public class AdminEndpoint implements CustomEndpoint {
     private Mono<ServerResponse> backfillOne(ServerRequest request) {
         String name = request.pathVariable("name");
         return client.fetch(Post.class, name)
-            .filter(this::isPublished)
-            .map(post -> {
-                dispatchPost(post);
-                return post;
+            .filter(PostFieldGeneration::isPublished)
+            .flatMap(post -> {
+                boolean missing = missingCover(post) || missingSummary(post);
+                if (missing) {
+                    dispatchPost(post);
+                }
+                return ServerResponse.ok().bodyValue(Map.of("dispatched", missing ? 1 : 0, "name", name));
             })
-            .flatMap(post -> ServerResponse.ok().bodyValue(Map.of("dispatched", 1, "name", name)))
             .switchIfEmpty(ServerResponse.notFound().build());
     }
 
@@ -458,36 +459,24 @@ public class AdminEndpoint implements CustomEndpoint {
     private void dispatchPost(Post post) {
         String name = post.getMetadata().getName();
         if (missingCover(post)) {
-            coverService.onPublished(name);
+            coverService.dispatchBackfill(name);
         }
         if (missingSummary(post)) {
-            summaryService.onPublished(name);
+            summaryService.dispatchBackfill(name);
         }
     }
 
     private Flux<Post> listPublished() {
         return client.listAll(Post.class, ListOptions.builder().build(), Sort.unsorted())
-            .filter(this::isPublished);
-    }
-
-    private boolean isPublished(Post post) {
-        if (post == null || post.getSpec() == null) {
-            return false;
-        }
-        if (Boolean.TRUE.equals(post.getSpec().getDeleted())) {
-            return false;
-        }
-        return !Boolean.FALSE.equals(post.getSpec().getPublish());
+            .filter(PostFieldGeneration::isPublished);
     }
 
     private boolean missingCover(Post post) {
-        return !StringUtils.hasText(post.getSpec().getCover());
+        return coverService.missing(post.getSpec());
     }
 
     private boolean missingSummary(Post post) {
-        Post.Excerpt excerpt = post.getSpec().getExcerpt();
-        String raw = excerpt == null ? null : excerpt.getRaw();
-        return !StringUtils.hasText(raw);
+        return summaryService.missing(post.getSpec());
     }
 
     /** 分类维度：未绑定任何分类的文章才算缺分类；已绑分类（含兜底）保持不动。 */

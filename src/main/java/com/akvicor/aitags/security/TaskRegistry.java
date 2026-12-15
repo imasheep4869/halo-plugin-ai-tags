@@ -37,8 +37,13 @@ public class TaskRegistry {
     /** 订阅并登记一个 Mono 链路。 */
     public <T> Disposable subscribe(Mono<T> source, Consumer<? super T> onNext,
         Consumer<? super Throwable> onError) {
-        Disposable disposable = source.subscribe(onNext, onError);
-        return register(disposable);
+        // 先登记后订阅，避免同步完成的任务长期留在注册表里。
+        Disposable.Swap handle = Disposables.swap();
+        if (disposables.add(handle)) {
+            handle.update(source.doFinally(signal -> disposables.remove(handle))
+                .subscribe(onNext, onError));
+        }
+        return handle;
     }
 
     /** 插件生命周期结束：取消全部在途任务。 */

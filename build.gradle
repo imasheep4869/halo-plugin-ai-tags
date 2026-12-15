@@ -38,6 +38,7 @@ tasks.withType(JavaCompile).configureEach {
 
 test {
     useJUnitPlatform()
+    systemProperty 'java.awt.headless', 'true'
 }
 
 halo {

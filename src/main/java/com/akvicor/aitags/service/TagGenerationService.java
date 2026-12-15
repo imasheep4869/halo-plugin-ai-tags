@@ -1,9 +1,7 @@
 package com.akvicor.aitags.service;
 
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -12,16 +10,12 @@ import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.util.retry.Retry;
 import run.halo.app.content.ContentWrapper;
 import run.halo.app.content.PostContentService;
 import run.halo.app.core.extension.content.Post;
@@ -41,13 +35,10 @@ import com.akvicor.aitags.setting.TagSettings;
 import com.akvicor.aitags.setting.TagSettingService;
 
 /**
- * 依据文章标题与正文，调用 AI Foundation 语言模型提炼标签，
- * 与原有标签合并去重后回写；标签库中不存在的标签自动创建。
+ * 仅为没有标签的已发布文章提炼标签，标签库中不存在的标签自动创建。
  */
 @Component
-public class TagGenerationService {
-
-    private static final Logger log = LoggerFactory.getLogger(TagGenerationService.class);
+public class TagGenerationService extends PostFieldGeneration {
 
     private static final int MAX_BODY_LENGTH = 4000;
     private static final int MAX_OUTPUT_TOKENS = 200;
@@ -62,113 +53,41 @@ public class TagGenerationService {
     private static final Pattern BRACKET_PATTERN = Pattern.compile("[\\[\\]\\{\\}\"“”'`]");
     private static final Pattern SLUG_PATTERN = Pattern.compile("[^a-z0-9]+");
 
-    private final ReactiveExtensionClient client;
-    private final PostContentService postContentService;
     private final ExtensionGetter extensionGetter;
-    private final TagSettingService settingService;
-    private final TaskRegistry taskRegistry;
 
     public TagGenerationService(ReactiveExtensionClient client,
                                 PostContentService postContentService,
                                 ExtensionGetter extensionGetter,
                                 TagSettingService settingService,
                                 TaskRegistry taskRegistry) {
-        this.client = client;
-        this.postContentService = postContentService;
+        super("标签", client, postContentService, settingService, taskRegistry);
         this.extensionGetter = extensionGetter;
-        this.settingService = settingService;
-        this.taskRegistry = taskRegistry;
     }
 
-    /**
-     * 文章发布后异步触发，不阻塞发布流程。
-     */
-    public void onPublished(String postName) {
-        taskRegistry.subscribe(
-            backfillOne(postName),
-            ok -> log.info("文章 [{}] 自动标签完成", postName),
-            err -> log.error("文章 [{}] 自动标签失败", postName, err)
-        );
+    @Override
+    public boolean missing(Post.PostSpec spec) {
+        return spec.getTags() == null || spec.getTags().isEmpty();
     }
 
-    /**
-     * 手动补齐单篇标签：提炼后与原有标签合并去重回写，返回补齐结果。
-     * 供后台批量/单篇补齐端点复用。
-     */
-    public Mono<Map<String, Object>> backfillOne(String postName) {
-        return Mono.zip(
-                client.fetch(Post.class, postName),
-                loadContent(postName),
-                settingService.getSettings()
-            )
-            .flatMap(tuple -> process(tuple.getT1(), tuple.getT2(), tuple.getT3()))
-            .map(tags -> {
-                Map<String, Object> d = new LinkedHashMap<>();
-                d.put("status", "tagged");
-                d.put("tags", tags);
-                d.put("message", "已补充标签");
-                return d;
-            })
-            .onErrorResume(e -> {
-                log.warn("文章 [{}] 标签补齐失败：{}", postName, e.getMessage());
-                Map<String, Object> d = new LinkedHashMap<>();
-                d.put("status", "failed");
-                d.put("message", e.getMessage());
-                return Mono.just(d);
-            });
-    }
-
-    private Mono<ContentWrapper> loadContent(String postName) {
-        return postContentService.getReleaseContent(postName)
-            .onErrorResume(e -> {
-                log.debug("读取发布正文失败，退回草稿正文：{}", e.getMessage());
-                return postContentService.getHeadContent(postName);
-            })
-            .onErrorResume(e -> {
-                log.warn("读取文章正文失败：{}", e.getMessage());
-                return Mono.empty();
-            });
-    }
-
-    private Mono<List<String>> process(Post post, ContentWrapper wrapper, TagSettings settings) {
-        if (post == null || post.getSpec() == null) {
-            return Mono.just(List.of());
-        }
-        if (Boolean.TRUE.equals(post.getSpec().getDeleted())) {
-            return Mono.just(List.of());
-        }
-
+    @Override
+    protected Mono<Map<String, Object>> generate(Release release, Post post,
+        ContentWrapper wrapper, TagSettings settings) {
         String title = post.getSpec().getTitle();
         String body = extractBody(wrapper);
         if (!StringUtils.hasText(title) && !StringUtils.hasText(body)) {
-            log.info("文章正文与标题均为空，跳过标签提炼");
-            return Mono.just(List.of());
+            return Mono.just(skip("无标题与正文"));
         }
 
-        String postName = post.getMetadata().getName();
-
         return resolveModel(settings)
-            .flatMap(model -> ModelRetry.withRetry(model.generateText(buildRequest(title, body, settings))))
+            .flatMap(model -> model.generateText(buildRequest(title, body, settings)))
             .map(this::resultText)
             .map(text -> parseTags(text, settings.getMaxTags()))
-            .flatMap(this::resolveTagNames)
-            .flatMap(newTagNames -> writeTags(postName, newTagNames));
-    }
-
-    /**
-     * 回写前重新拉取最新文章，避免流程期间的并发更新导致乐观锁冲突；
-     * 若仍遇版本冲突，退避后重试一次（重试会重新拉取最新实体）。
-     */
-    private Mono<List<String>> writeTags(String postName, List<String> newTagNames) {
-        return client.fetch(Post.class, postName)
-            .flatMap(latest -> {
-                List<String> existing = nullSafeList(latest.getSpec().getTags());
-                List<String> merged = merge(existing, newTagNames);
-                latest.getSpec().setTags(merged);
-                return client.update(latest).thenReturn(merged);
-            })
-            .retryWhen(Retry.backoff(2, Duration.ofMillis(200))
-                .filter(OptimisticLockingFailureException.class::isInstance));
+            .filter(words -> !words.isEmpty())
+            .switchIfEmpty(Mono.error(new IllegalStateException("模型未返回有效标签")))
+            .flatMap(words -> fetchMissing(release).flatMap(latest -> resolveTagNames(words)))
+            .filter(names -> !names.isEmpty())
+            .flatMap(names -> write(release, spec -> spec.setTags(names),
+                Map.of("status", "tagged", "message", "已补充标签", "tags", names)));
     }
 
     private String extractBody(ContentWrapper wrapper) {
@@ -203,6 +122,7 @@ public class TagGenerationService {
         prompt.append("正文：").append(body == null ? "" : body.trim());
         return GenerateTextRequest.builder()
             .system(SYSTEM_PROMPT)
+            .maxRetries(0)
             .prompt(prompt.toString())
             .maxOutputTokens(MAX_OUTPUT_TOKENS)
             .temperature(settings.getTemperature())
@@ -267,7 +187,8 @@ public class TagGenerationService {
             .collectList()
             .map(this::indexByNormalizedName)
             .flatMap(index -> Flux.fromIterable(tagWords)
-                .flatMap(word -> resolveOrCreate(word, index))
+                .concatMap(word -> resolveOrCreate(word, index))
+                .distinct()
                 .collectList());
     }
 
@@ -313,19 +234,6 @@ public class TagGenerationService {
         tag.setSpec(spec);
 
         return client.create(tag);
-    }
-
-    /**
-     * 保留原有标签，追加新标签并去重，保持先后顺序。
-     */
-    private List<String> merge(List<String> existingTags, List<String> newTagNames) {
-        LinkedHashSet<String> merged = new LinkedHashSet<>(existingTags);
-        merged.addAll(nullSafeList(newTagNames));
-        return new ArrayList<>(merged);
-    }
-
-    private List<String> nullSafeList(List<String> list) {
-        return list == null ? List.of() : list;
     }
 
     private String normalize(String value) {

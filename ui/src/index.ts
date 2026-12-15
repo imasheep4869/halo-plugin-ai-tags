@@ -35,7 +35,11 @@ export default definePlugin({
           const name = post.post.metadata.name;
           const title = post.post.spec.title || name;
           try {
-            await axios.post(`${API_BASE}/backfill/${name}`);
+            const { data } = await axios.post(`${API_BASE}/backfill/${name}`);
+            if (!data.dispatched) {
+              Toast.warning(`《${title}》已有封面和简介`);
+              return;
+            }
             Toast.success(`已派发《${title}》的封面与简介补齐任务`);
           } catch (e) {
             Toast.error("补齐失败，请稍后重试");
@@ -54,6 +58,8 @@ export default definePlugin({
             const { data } = await axios.post(`${API_BASE}/backfill/tags/${name}`);
             if (data.status === "failed") {
               Toast.error(`《${title}》标签补齐失败：${data.message || "模型不可用"}`);
+            } else if (data.status === "skipped") {
+              Toast.warning(`《${title}》${data.message}`);
             } else {
               const tags = (data.tags || []).join("、");
               Toast.success(`《${title}》标签：${tags || "已补齐"}`);

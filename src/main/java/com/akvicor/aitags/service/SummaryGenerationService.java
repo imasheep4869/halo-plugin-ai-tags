@@ -1,17 +1,11 @@
 package com.akvicor.aitags.service;
 
-import java.time.Duration;
-import java.util.LinkedHashMap;
 import java.util.Map;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
 
 import reactor.core.publisher.Mono;
-import reactor.util.retry.Retry;
 import run.halo.aifoundation.AiModelService;
 import run.halo.aifoundation.chat.GenerateTextRequest;
 import run.halo.aifoundation.chat.GenerateTextResult;
@@ -31,9 +25,7 @@ import com.akvicor.aitags.setting.TagSettingService;
  * 回写到文章 excerpt.raw；已有摘要保持不变，不覆盖人工内容。
  */
 @Component
-public class SummaryGenerationService {
-
-    private static final Logger log = LoggerFactory.getLogger(SummaryGenerationService.class);
+public class SummaryGenerationService extends PostFieldGeneration {
 
     private static final int MAX_BODY_LENGTH = 1000;
     private static final int DEFAULT_MAX_LENGTH = 100;
@@ -46,63 +38,27 @@ public class SummaryGenerationService {
         2. 只输出简介正文本身，不要标题、不要列表、不要分点、不要序号；
         3. 不要包裹引号，不要重复文章标题，不要输出 JSON 或代码块。""";
 
-    private final ReactiveExtensionClient client;
-    private final PostContentService postContentService;
     private final ExtensionGetter extensionGetter;
-    private final TagSettingService settingService;
-    private final TaskRegistry taskRegistry;
 
     public SummaryGenerationService(ReactiveExtensionClient client,
                                    PostContentService postContentService,
                                    ExtensionGetter extensionGetter,
                                    TagSettingService settingService,
                                    TaskRegistry taskRegistry) {
-        this.client = client;
-        this.postContentService = postContentService;
+        super("简介", client, postContentService, settingService, taskRegistry);
         this.extensionGetter = extensionGetter;
-        this.settingService = settingService;
-        this.taskRegistry = taskRegistry;
     }
 
-    /**
-     * 文章发布后异步触发，不阻塞发布流程。
-     */
-    public void onPublished(String postName) {
-        taskRegistry.subscribe(
-            backfillOne(postName),
-            ok -> log.info("文章 [{}] AI 简介处理完成：{}", postName, ok.get("status")),
-            err -> log.error("文章 [{}] AI 简介生成失败", postName, err)
-        );
+    @Override
+    public boolean missing(Post.PostSpec spec) {
+        return spec.getExcerpt() == null || !StringUtils.hasText(spec.getExcerpt().getRaw());
     }
 
-    /**
-     * 手动补齐单篇简介，返回补齐状态与原因：filled / skipped / failed。
-     * 供后台批量报告端点复用。
-     */
-    public Mono<Map<String, Object>> backfillOne(String postName) {
-        return Mono.zip(
-                client.fetch(Post.class, postName),
-                loadContent(postName),
-                settingService.getSettings()
-            )
-            .flatMap(tuple -> evaluate(tuple.getT1(), tuple.getT2(), tuple.getT3()))
-            .onErrorResume(e -> {
-                log.warn("文章 [{}] 简介补齐失败：{}", postName, e.getMessage());
-                return Mono.just(fail(e.getMessage()));
-            });
-    }
-
-    private Mono<Map<String, Object>> evaluate(Post post, ContentWrapper wrapper, TagSettings settings) {
-        if (post == null || post.getSpec() == null || Boolean.TRUE.equals(post.getSpec().getDeleted())) {
-            return Mono.just(skip("文章不存在或已删除"));
-        }
+    @Override
+    protected Mono<Map<String, Object>> generate(Release release, Post post,
+        ContentWrapper wrapper, TagSettings settings) {
         if (!Boolean.TRUE.equals(settings.getSummaryEnabled())) {
             return Mono.just(skip("简介生成未开启"));
-        }
-
-        String existingRaw = rawSummary(post);
-        if (StringUtils.hasText(existingRaw)) {
-            return Mono.just(skip("已有简介，保持不动"));
         }
 
         String title = post.getSpec().getTitle();
@@ -112,51 +68,18 @@ public class SummaryGenerationService {
         }
 
         int maxLength = resolveMaxLength(settings);
-        String postName = post.getMetadata().getName();
         return resolveModel(settings)
-            .flatMap(model -> ModelRetry.withRetry(model.generateText(buildRequest(title, body, settings, maxLength))))
+            .flatMap(model -> model.generateText(buildRequest(title, body, settings, maxLength)))
             .map(this::resultText)
             .map(text -> cleanSummary(text, maxLength))
             .filter(StringUtils::hasText)
             .switchIfEmpty(Mono.error(new IllegalStateException("模型未返回有效简介")))
-            .flatMap(summary -> writeSummary(postName, summary))
-            .then(Mono.just(filled("已生成简介")));
-    }
-
-    private Map<String, Object> status(String status, String message) {
-        Map<String, Object> d = new LinkedHashMap<>();
-        d.put("status", status);
-        d.put("message", message);
-        return d;
-    }
-
-    private Map<String, Object> skip(String message) {
-        return status("skipped", message);
-    }
-
-    private Map<String, Object> filled(String message) {
-        return status("filled", message);
-    }
-
-    private Map<String, Object> fail(String message) {
-        return status("failed", message);
-    }
-
-    private Mono<ContentWrapper> loadContent(String postName) {
-        return postContentService.getReleaseContent(postName)
-            .onErrorResume(e -> {
-                log.debug("读取发布正文失败，退回草稿正文：{}", e.getMessage());
-                return postContentService.getHeadContent(postName);
-            })
-            .onErrorResume(e -> {
-                log.warn("读取文章正文失败：{}", e.getMessage());
-                return Mono.empty();
-            });
-    }
-
-    private String rawSummary(Post post) {
-        Post.Excerpt excerpt = post.getSpec().getExcerpt();
-        return excerpt == null ? null : excerpt.getRaw();
+            .flatMap(summary -> write(release, spec -> {
+                Post.Excerpt excerpt = new Post.Excerpt();
+                excerpt.setRaw(summary);
+                excerpt.setAutoGenerate(false);
+                spec.setExcerpt(excerpt);
+            }, filled()));
     }
 
     private String extractBody(ContentWrapper wrapper) {
@@ -204,6 +127,7 @@ public class SummaryGenerationService {
         String systemPrompt = SYSTEM_PROMPT.replace("{max}", String.valueOf(maxLength));
         return GenerateTextRequest.builder()
             .system(systemPrompt)
+            .maxRetries(0)
             .prompt(prompt.toString())
             .maxOutputTokens(resolveMaxTokens(maxLength))
             .temperature(settings.getTemperature())
@@ -238,25 +162,5 @@ public class SummaryGenerationService {
             value = value.substring(0, maxLength);
         }
         return value;
-    }
-
-    /**
-     * 回写前重新拉取最新文章，避免并发更新导致乐观锁冲突；冲突后退避重试一次。
-     */
-    private Mono<Void> writeSummary(String postName, String summary) {
-        return client.fetch(Post.class, postName)
-            .flatMap(latest -> {
-                Post.Excerpt excerpt = latest.getSpec().getExcerpt();
-                if (excerpt == null) {
-                    excerpt = new Post.Excerpt();
-                    latest.getSpec().setExcerpt(excerpt);
-                }
-                excerpt.setRaw(summary);
-                excerpt.setAutoGenerate(Boolean.FALSE);
-                return client.update(latest);
-            })
-            .retryWhen(Retry.backoff(2, Duration.ofMillis(200))
-                .filter(OptimisticLockingFailureException.class::isInstance))
-            .then();
     }
 }

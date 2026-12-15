@@ -22,7 +22,7 @@ spec:
           max: 10
           step: 1
           validation: 'required|number|between:1,10'
-          help: 模型提炼后最多保留的标签个数，原有手动标签不计入此上限
+          help: 仅在文章没有标签时提炼，最多保留此数量的标签
         - $formkit: number
           name: temperature
           label: 标签生成温度

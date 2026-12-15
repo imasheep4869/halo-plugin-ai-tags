@@ -7,9 +7,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
-import java.time.Duration;
 import java.util.Base64;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -22,7 +20,6 @@ import org.slf4j.LoggerFactory;
 import org.springframework.core.io.buffer.DataBuffer;
 import org.springframework.core.io.buffer.DataBufferFactory;
 import org.springframework.core.io.buffer.DefaultDataBufferFactory;
-import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.MediaType;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
@@ -34,7 +31,6 @@ import org.springframework.util.StringUtils;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
-import reactor.util.retry.Retry;
 
 import com.akvicor.aitags.security.SafeHttp;
 import com.akvicor.aitags.security.TaskRegistry;
@@ -59,7 +55,7 @@ import com.akvicor.aitags.setting.TagSettingService;
  * 上传到附件库并回写文章 cover；已有封面保持不变，不覆盖人工选择的图。
  */
 @Component
-public class CoverGenerationService {
+public class CoverGenerationService extends PostFieldGeneration {
 
     private static final Logger log = LoggerFactory.getLogger(CoverGenerationService.class);
 
@@ -74,12 +70,8 @@ public class CoverGenerationService {
     /** 封面下载字节上限（10 MB）。 */
     private static final long MAX_IMAGE_BYTES = 10L * 1024 * 1024;
 
-    private final ReactiveExtensionClient client;
-    private final PostContentService postContentService;
     private final ExtensionGetter extensionGetter;
     private final AttachmentService attachmentService;
-    private final TagSettingService settingService;
-    private final TaskRegistry taskRegistry;
 
     public CoverGenerationService(ReactiveExtensionClient client,
                                   PostContentService postContentService,
@@ -87,51 +79,21 @@ public class CoverGenerationService {
                                   AttachmentService attachmentService,
                                   TagSettingService settingService,
                                   TaskRegistry taskRegistry) {
-        this.client = client;
-        this.postContentService = postContentService;
+        super("封面", client, postContentService, settingService, taskRegistry);
         this.extensionGetter = extensionGetter;
         this.attachmentService = attachmentService;
-        this.settingService = settingService;
-        this.taskRegistry = taskRegistry;
     }
 
-    /**
-     * 文章发布后异步触发，不阻塞发布流程。
-     */
-    public void onPublished(String postName) {
-        taskRegistry.subscribe(
-            backfillOne(postName),
-            ok -> log.info("文章 [{}] 封面处理完成：{}", postName, ok.get("status")),
-            err -> log.error("文章 [{}] 封面生成失败", postName, err)
-        );
+    @Override
+    public boolean missing(Post.PostSpec spec) {
+        return !StringUtils.hasText(spec.getCover());
     }
 
-    /**
-     * 手动补齐单篇封面，返回补齐状态与原因：filled / skipped / failed。
-     * 供后台批量报告端点复用。
-     */
-    public Mono<Map<String, Object>> backfillOne(String postName) {
-        return Mono.zip(
-                client.fetch(Post.class, postName),
-                loadContent(postName),
-                settingService.getSettings()
-            )
-            .flatMap(tuple -> evaluate(tuple.getT1(), tuple.getT2(), tuple.getT3()))
-            .onErrorResume(e -> {
-                log.warn("文章 [{}] 封面补齐失败：{}", postName, e.getMessage());
-                return Mono.just(fail(e.getMessage()));
-            });
-    }
-
-    private Mono<Map<String, Object>> evaluate(Post post, ContentWrapper wrapper, TagSettings settings) {
-        if (post == null || post.getSpec() == null || Boolean.TRUE.equals(post.getSpec().getDeleted())) {
-            return Mono.just(skip("文章不存在或已删除"));
-        }
+    @Override
+    protected Mono<Map<String, Object>> generate(Release release, Post post,
+        ContentWrapper wrapper, TagSettings settings) {
         if (!Boolean.TRUE.equals(settings.getCoverEnabled())) {
             return Mono.just(skip("封面生成未开启"));
-        }
-        if (StringUtils.hasText(post.getSpec().getCover())) {
-            return Mono.just(skip("已有封面，保持不动"));
         }
         if (!StringUtils.hasText(settings.getPolicyName())) {
             return Mono.just(skip("未配置封面存储策略"));
@@ -145,42 +107,14 @@ public class CoverGenerationService {
 
         String prompt = buildPrompt(title, body, settings);
         return resolveImageModel(settings)
-            .flatMap(model -> ModelRetry.withRetry(model.generateImage(buildImageRequest(prompt, settings))))
+            .flatMap(model -> model.generateImage(buildImageRequest(prompt, settings)))
+            .switchIfEmpty(Mono.error(new IllegalStateException("图片模型未返回结果")))
             .flatMap(this::firstImage)
-            .flatMap(file -> upload(file, post, settings))
-            .flatMap(attachment -> writeCover(post.getMetadata().getName(), attachment))
-            .then(Mono.just(filled("已生成封面")));
-    }
-
-    private Map<String, Object> status(String status, String message) {
-        Map<String, Object> d = new LinkedHashMap<>();
-        d.put("status", status);
-        d.put("message", message);
-        return d;
-    }
-
-    private Map<String, Object> skip(String message) {
-        return status("skipped", message);
-    }
-
-    private Map<String, Object> filled(String message) {
-        return status("filled", message);
-    }
-
-    private Map<String, Object> fail(String message) {
-        return status("failed", message);
-    }
-
-    private Mono<ContentWrapper> loadContent(String postName) {
-        return postContentService.getReleaseContent(postName)
-            .onErrorResume(e -> {
-                log.debug("读取发布正文失败，退回草稿正文：{}", e.getMessage());
-                return postContentService.getHeadContent(postName);
-            })
-            .onErrorResume(e -> {
-                log.warn("读取文章正文失败：{}", e.getMessage());
-                return Mono.empty();
-            });
+            .flatMap(file -> fetchMissing(release).flatMap(latest -> upload(file, latest, settings)
+                .flatMap(this::permalink)
+                .filter(StringUtils::hasText)
+                .switchIfEmpty(Mono.error(new IllegalStateException("未获取到封面附件链接")))))
+            .flatMap(url -> write(release, spec -> spec.setCover(url), filled()));
     }
 
     private String extractBody(ContentWrapper wrapper) {
@@ -208,6 +142,7 @@ public class CoverGenerationService {
 
     private GenerateImageRequest buildImageRequest(String prompt, TagSettings settings) {
         return GenerateImageRequest.builder()
+            .maxRetries(0)
             .prompt(prompt)
             .aspectRatio(settings.getAspectRatio())
             .n(1)
@@ -318,21 +253,11 @@ public class CoverGenerationService {
             List.of(new SimpleGrantedAuthority("ROLE_USER")));
     }
 
-    private Mono<Void> writeCover(String postName, Attachment attachment) {
+    private Mono<String> permalink(Attachment attachment) {
         String permalink = attachment.getStatus() == null ? null : attachment.getStatus().getPermalink();
-        Mono<String> permalinkMono = StringUtils.hasText(permalink)
+        return StringUtils.hasText(permalink)
             ? Mono.just(permalink)
             : attachmentService.getPermalink(attachment).map(URI::toString);
-
-        return permalinkMono
-            .flatMap(url -> client.fetch(Post.class, postName)
-                .flatMap(latest -> {
-                    latest.getSpec().setCover(url);
-                    return client.update(latest);
-                }))
-            .retryWhen(Retry.backoff(2, Duration.ofMillis(200))
-                .filter(OptimisticLockingFailureException.class::isInstance))
-            .then();
     }
 
     private MediaType resolveMediaType(String mediaType) {
@@ -346,7 +271,7 @@ public class CoverGenerationService {
         return MediaType.IMAGE_PNG;
     }
 
-    private String buildFilename(String postName, MediaType mediaType) {
+    static String buildFilename(String postName, MediaType mediaType) {
         String suffix = "png";
         String subtype = mediaType.getSubtype();
         if ("jpeg".equalsIgnoreCase(subtype) || "jpg".equalsIgnoreCase(subtype)) {
@@ -356,7 +281,8 @@ public class CoverGenerationService {
         } else if ("gif".equalsIgnoreCase(subtype)) {
             suffix = "gif";
         }
-        String shortName = postName == null ? "cover" : postName.replace("-", "").substring(0, Math.min(8, postName.length()));
+        String compact = postName == null ? "" : postName.replaceAll("[^a-zA-Z0-9]", "");
+        String shortName = compact.isEmpty() ? "cover" : compact.substring(0, Math.min(8, compact.length()));
         return "cover-" + shortName + "." + suffix;
     }
 
